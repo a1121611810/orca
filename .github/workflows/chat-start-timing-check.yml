@@ -1,0 +1,77 @@
+name: Chat start timing check
+on:
+  push:
+    branches: [chat-start-timing-check]
+permissions:
+  contents: read
+concurrency:
+  group: chat-start-timing-check
+  cancel-in-progress: true
+jobs:
+  verify:
+    runs-on: macos-15
+    timeout-minutes: 40
+    env:
+      ORCA_BACKGROUND_LAUNCH: '1'
+      ORCA_BUILD_OUTPUT_CACHE: '0'
+      BASE: 0620f1d7b65f7d660b3773ff686adde7d224ca9d
+      # Turns usage events on in the test builds; every event goes to the local sink below.
+      ORCA_BUILD_IDENTITY: stable
+      ORCA_POSTHOG_WRITE_KEY: phc_fixture_local_only
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Prepare fixtures
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          mkdir "$RUNNER_TEMP/driver" "$RUNNER_TEMP/fix"
+          cp verification/*.cjs "$RUNNER_TEMP/driver/"
+          echo '127.0.0.1 us.i.posthog.com' | sudo tee -a /etc/hosts >/dev/null
+          sudo dscacheutil -flushcache
+          chain="$RUNNER_TEMP/fixture.keychain-db"
+          security create-keychain -p fixture "$chain"
+          security unlock-keychain -p fixture "$chain"
+          security set-keychain-settings -lut 2400 "$chain"
+          security default-keychain -s "$chain"
+          security list-keychains -s "$chain"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj '/CN=us.i.posthog.com' -keyout "$RUNNER_TEMP/k.pem" -out "$RUNNER_TEMP/c.pem" 2>/dev/null
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ env.BASE }}
+          persist-credentials: false
+      - name: Install dependencies
+        uses: ./.github/actions/install-node-dependencies
+        with:
+          native-runtime: electron
+          cache-pnpm-store: 'false'
+          persist-native-cache: 'false'
+      - name: Build main
+        run: &build |
+          log="$RUNNER_TEMP/build.log"
+          { pnpm run build:electron-vite --mode e2e && pnpm rebuild bun &&
+            ORCAD_BUN_EXECUTABLE="$PWD/node_modules/.bin/bun" node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON config/scripts/desktop-build/build-daemon-jit-runtime.mjs; } > "$log" 2>&1 || { tail -40 "$log"; exit 1; }
+          grep -rlq phc_fixture_local_only out/main
+          ls out/desktop-daemon-jit
+      - name: Keep the main build
+        run: |
+          git worktree add --quiet --detach "$RUNNER_TEMP/main-tree" HEAD
+          mv out "$RUNNER_TEMP/main-tree/out"
+          ln -s "$GITHUB_WORKSPACE/node_modules" "$RUNNER_TEMP/main-tree/node_modules"
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          clean: false
+      - name: Build candidate
+        run: *build
+      - name: Drive both builds
+        run: |
+          fix="$(cd "$RUNNER_TEMP/fix" && pwd -P)"
+          for b in main pr; do node "$RUNNER_TEMP/driver/prepare.cjs" "$fix/$b" "$HOME"; done
+          node "$RUNNER_TEMP/driver/sink.cjs" "$RUNNER_TEMP/k.pem" "$RUNNER_TEMP/c.pem" 18443 "$fix/sink.jsonl" &
+          sink=$!
+          node "$RUNNER_TEMP/driver/drive.cjs" "$fix" "$HOME" 18443 5 main="$RUNNER_TEMP/main-tree" pr="$GITHUB_WORKSPACE"
+          kill "$sink"
+      - name: Remove disposable credentials
+        if: always()
+        run: security delete-keychain "$RUNNER_TEMP/fixture.keychain-db"
